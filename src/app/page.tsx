@@ -80,6 +80,7 @@ export default function Home() {
       return;
     }
 
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot read of window.location (unavailable during SSR) whose sibling branches run side effects (toast, history.replaceState) that cannot run during render
     setSharedCourses(newCourses);
   }, [favoritesReady, favorites, showToast]);
 

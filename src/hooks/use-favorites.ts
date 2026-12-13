@@ -18,20 +18,17 @@ export function useFavorites() {
   // Initialize empty for SSR hydration safety — localStorage is read in useEffect
   const [favorites, setFavorites] = useState<string[]>([]);
   const [favoriteDetails, setFavoriteDetails] = useState<FavoriteEntry[]>([]);
-  const [favoritesReady, setFavoritesReady] = useState(false);
+  const [serverFavoritesLoaded, setServerFavoritesLoaded] = useState(false);
+
+  // Anonymous users are ready once auth resolves; logged-in users once the server fetch settles
+  const favoritesReady = isLoggedIn ? serverFavoritesLoaded : !isLoading;
 
   // Populate from localStorage after mount (avoids React #418 hydration mismatch)
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage is an external store that must not be read during render: server HTML has no favorites, so reading it in a useState initializer causes a hydration mismatch
     setFavorites(localGetFavorites());
     setFavoriteDetails(localGetFavoriteDetails());
   }, []);
-
-  // Mark favorites ready once auth resolves for anonymous users
-  useEffect(() => {
-    if (!isLoading && !isLoggedIn) {
-      setFavoritesReady(true);
-    }
-  }, [isLoading, isLoggedIn]);
 
   // Logged-in mode: fetch server favorites and overwrite local state + localStorage
   useEffect(() => {
@@ -62,7 +59,7 @@ export function useFavorites() {
         // Keep localStorage data on fetch failure
       } finally {
         if (!cancelled) {
-          setFavoritesReady(true);
+          setServerFavoritesLoaded(true);
         }
       }
     }

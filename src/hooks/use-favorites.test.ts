@@ -168,6 +168,44 @@ describe("useFavorites", () => {
         expect(result.current.favoritesReady).toBe(true);
       });
     });
+
+    it("keeps favoritesReady false while auth is still loading", () => {
+      mockedUseAuth.mockReturnValue({
+        user: null,
+        isLoggedIn: false,
+        isLoading: true,
+        favoritesVersion: 0,
+        showToast: mockShowToast,
+        signOut: vi.fn(),
+        deleteAccount: vi.fn(),
+      });
+
+      const { result } = renderHook(() => useFavorites());
+
+      expect(result.current.favoritesReady).toBe(false);
+    });
+
+    it("becomes ready after signing out without waiting for a server fetch", () => {
+      const loggedIn = {
+        user: { userId: "u1", email: "a@b.com", name: "Sam" },
+        isLoggedIn: true,
+        isLoading: false,
+        favoritesVersion: 0,
+        showToast: mockShowToast,
+        signOut: vi.fn(),
+        deleteAccount: vi.fn(),
+      };
+      mockedUseAuth.mockReturnValue(loggedIn);
+      mockFetch.mockReturnValue(new Promise(() => {}));
+
+      const { result, rerender } = renderHook(() => useFavorites());
+      expect(result.current.favoritesReady).toBe(false);
+
+      mockedUseAuth.mockReturnValue({ ...loggedIn, user: null, isLoggedIn: false });
+      rerender();
+
+      expect(result.current.favoritesReady).toBe(true);
+    });
   });
 
   describe("logged-in mode", () => {

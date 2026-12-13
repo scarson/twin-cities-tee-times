@@ -447,3 +447,22 @@ Recorded the Vite+ 1.0 evaluation in `docs/research/2026-10-15-viteplus-evaluati
 ### Quality checks
 
 `npm ci` clean (Node 24 / npm 11). `npm test` **783 passing / 59 files** (six pre-existing canvas warnings), `npx tsc --noEmit` clean, `npm run lint` **0 errors / 3 pre-existing warnings**, `npx @opennextjs/cloudflare build` complete, `npm run test:smoke` **21 passed / 3 skipped** (unchanged).
+
+## 2026-12-13 — eslint-config-next 16.5.1 and its React Compiler lint errors
+
+**Branch:** `fix/react-hooks-set-state-in-effect` → PR targets `dev` (Routine). Replaces Dependabot PR #201, whose Lint job failed.
+
+eslint-config-next 16.5.1 (range `^16.4.3`) enables `react-hooks/set-state-in-effect`, which reported four errors. Each was resolved in the code where the state could be derived, and suppressed inline with a reason where the effect reads an external system.
+
+- **`src/hooks/use-favorites.ts`** — `favoritesReady` is derived during render (`isLoggedIn ? serverFavoritesLoaded : !isLoading`) instead of being set by an effect. The localStorage read after mount keeps its effect, with a suppression: reading it during render causes a hydration mismatch.
+- **`src/app/courses/[id]/page.tsx`** — `loading` is derived from a request key (`id` + selected dates) compared with the key of the last completed fetch. The fetch moved into the effect with a `cancelled` flag, and refresh bumps a counter. This also fixes a race: a slow response for a date that is no longer selected used to overwrite the newer results.
+- **`src/app/page.tsx`** — the share-link effect keeps its `setSharedCourses` call, with a suppression: it reads `window.location` and its other branches run side effects (toast, `history.replaceState`).
+- **`src/components/auth-provider.tsx`** — the bump also added the `@next/next/no-location-assign-relative-destination` warning on the post-account-deletion `window.location.href = "/"`. Suppressed: a full page load is intended so no client state from the deleted account survives.
+
+### Gotchas
+
+- The rule flags an effect that calls a `useCallback` function containing `setState`, even when every `setState` in it runs after an `await`. An async function declared inside the effect body is not flagged. Fetch inside the effect rather than through a `useCallback` helper.
+
+### Quality checks
+
+New `src/app/courses/[id]/page.test.tsx` (6 tests; the stale-response test failed before the fix) and two `favoritesReady` tests in `use-favorites.test.ts`. `npm test` **794 passing / 60 files** (six pre-existing canvas warnings), `npx tsc --noEmit` clean, `npm run lint` **0 errors / 3 pre-existing warnings**.
