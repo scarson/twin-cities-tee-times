@@ -4,6 +4,26 @@ Running record of substantive implementation work: what was built, key decisions
 
 ---
 
+## 2026-11-02 — TypeScript 7 side by side with the TypeScript 6 API (branch `build/typescript-7-side-by-side`)
+
+**Context:** Dependabot PR #165 (typescript 6.0.3 → 7.0.2) failed Lint, Build and E2E. TypeScript 7.0 is the native compiler and ships no JavaScript API: the `typescript@7` package's main export is only `lib/version.cjs`. typescript-eslint (8.72.1 peer range `>=4.8.4 <6.1.0`) and `next build` load `typescript` programmatically, so replacing it breaks both. The 7.0 announcement says the new API is expected in TypeScript 7.1 (beta 2026-10-20), and typescript-eslint's TS 7 support is in progress against it (typescript-eslint issue #10940).
+
+### What shipped
+
+The side-by-side setup from the TypeScript 7.0 announcement:
+
+- `"@typescript/native": "npm:typescript@^7.0.2"` provides `tsc`, so `npx tsc --noEmit` (CI's Type Check job) runs TypeScript 7.
+- `"typescript": "npm:@typescript/typescript6@^6.0.2"` keeps the `typescript` package name on the TypeScript 6 API for typescript-eslint and Next.js, and adds a `tsc6` command.
+- No `tsconfig.json` change was needed: none of 7.0's new hard errors (`baseUrl`, `moduleResolution: node`, `target: es5`, and others) apply.
+- `CLAUDE.md` and `AGENTS.md`: the tech stack row and a Language / Framework Gotchas entry explain the alias and say never to change `typescript` itself to `^7`.
+
+### Verification
+
+- `npx tsc --noEmit` on TypeScript 7.0.2: clean in 1.8 s, against 5.0 s for `tsc6` (cold, no incremental cache).
+- `require('typescript')` resolves to 6.0.3. `npm run lint`: 0 errors. `npm test`: 786/786.
+
+---
+
 ## 2026-11-02 — Inactive-course probe interval: hourly → daily (branch `fix/inactive-probe-daily`)
 
 **Context:** While diagnosing Deer Run's closed ForeUp tee sheet, the winter behaviour of the inactive-course probe came up. `runCronPoll` probed each inactive course (today + tomorrow, one `poll_log` row per date) whenever 60 minutes had passed. The design doc (`docs/plans/2026-03-08-tee-times-app-design.md`, course activity detection) specifies "a low-frequency background check (e.g., daily)".
@@ -427,3 +447,22 @@ Recorded the Vite+ 1.0 evaluation in `docs/research/2026-10-15-viteplus-evaluati
 ### Quality checks
 
 `npm ci` clean (Node 24 / npm 11). `npm test` **783 passing / 59 files** (six pre-existing canvas warnings), `npx tsc --noEmit` clean, `npm run lint` **0 errors / 3 pre-existing warnings**, `npx @opennextjs/cloudflare build` complete, `npm run test:smoke` **21 passed / 3 skipped** (unchanged).
+
+## 2026-12-13 — eslint-config-next 16.5.1 and its React Compiler lint errors
+
+**Branch:** `fix/react-hooks-set-state-in-effect` → PR targets `dev` (Routine). Replaces Dependabot PR #201, whose Lint job failed.
+
+eslint-config-next 16.5.1 (range `^16.4.3`) enables `react-hooks/set-state-in-effect`, which reported four errors. Each was resolved in the code where the state could be derived, and suppressed inline with a reason where the effect reads an external system.
+
+- **`src/hooks/use-favorites.ts`** — `favoritesReady` is derived during render (`isLoggedIn ? serverFavoritesLoaded : !isLoading`) instead of being set by an effect. The localStorage read after mount keeps its effect, with a suppression: reading it during render causes a hydration mismatch.
+- **`src/app/courses/[id]/page.tsx`** — `loading` is derived from a request key (`id` + selected dates) compared with the key of the last completed fetch. The fetch moved into the effect with a `cancelled` flag, and refresh bumps a counter. This also fixes a race: a slow response for a date that is no longer selected used to overwrite the newer results.
+- **`src/app/page.tsx`** — the share-link effect keeps its `setSharedCourses` call, with a suppression: it reads `window.location` and its other branches run side effects (toast, `history.replaceState`).
+- **`src/components/auth-provider.tsx`** — the bump also added the `@next/next/no-location-assign-relative-destination` warning on the post-account-deletion `window.location.href = "/"`. Suppressed: a full page load is intended so no client state from the deleted account survives.
+
+### Gotchas
+
+- The rule flags an effect that calls a `useCallback` function containing `setState`, even when every `setState` in it runs after an `await`. An async function declared inside the effect body is not flagged. Fetch inside the effect rather than through a `useCallback` helper.
+
+### Quality checks
+
+New `src/app/courses/[id]/page.test.tsx` (6 tests; the stale-response test failed before the fix) and two `favoritesReady` tests in `use-favorites.test.ts`. `npm test` **794 passing / 60 files** (six pre-existing canvas warnings), `npx tsc --noEmit` clean, `npm run lint` **0 errors / 3 pre-existing warnings**.

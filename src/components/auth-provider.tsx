@@ -115,6 +115,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setFavorites([]);
       setUser(null);
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full page load is intended after account deletion so no client state from the deleted account survives
       window.location.href = "/";
     } catch {
       showToast("Failed to delete account — try again");
