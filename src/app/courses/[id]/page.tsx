@@ -2,7 +2,7 @@
 // ABOUTME: Fetches course info and tee times, supports date selection and refresh.
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { useParams } from "next/navigation";
 import { DatePicker } from "@/components/date-picker";
 import { TeeTimeList } from "@/components/tee-time-list";
@@ -26,39 +26,52 @@ export default function CoursePage() {
   const [teeTimes, setTeeTimes] = useState<
     { course_id: string; date: string; time: string; price: number | null; holes: number; open_slots: number; course_name: string; course_city: string; booking_url: string; polled_at: string | null }[]
   >([]);
-  const [loading, setLoading] = useState(true);
-
-  const fetchData = useCallback(async (showSpinner = true) => {
-    if (showSpinner) setLoading(true);
-    try {
-      const [courseRes, ...timesResults] = await Promise.all([
-        fetch(`/api/courses/${id}`),
-        ...dates.map((date) =>
-          fetch(`/api/tee-times?date=${date}&courses=${id}`).then((r) => r.json())
-        ),
-      ]);
-      const courseData: { course?: typeof course } = await courseRes.json();
-      const merged = (timesResults as { teeTimes?: typeof teeTimes }[]).flatMap((r) => r.teeTimes ?? []);
-      merged.sort((a: { date: string; time: string }, b: { date: string; time: string }) =>
-        `${a.date}${a.time}`.localeCompare(`${b.date}${b.time}`)
-      );
-
-      setCourse(courseData.course ?? null);
-      setTeeTimes(merged);
-    } catch (err) {
-      console.error("Failed to fetch course data:", err);
-    } finally {
-      setLoading(false);
-    }
-  }, [id, dates]);
+  // The spinner shows until a fetch for the current course + dates has finished;
+  // refreshes of an already-loaded selection keep the existing list on screen.
+  const requestKey = `${id}|${dates.join(",")}`;
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const loading = loadedKey !== requestKey;
+  const [refreshCount, setRefreshCount] = useState(0);
 
   useEffect(() => {
     window.scrollTo(0, 0);
   }, []);
 
+  // Fetches on mount, on course/date change, and on each refresh. A response that
+  // arrives after the selection has changed is discarded so it cannot overwrite newer data.
   useEffect(() => {
+    let cancelled = false;
+
+    async function fetchData() {
+      try {
+        const [courseRes, ...timesResults] = await Promise.all([
+          fetch(`/api/courses/${id}`),
+          ...dates.map((date) =>
+            fetch(`/api/tee-times?date=${date}&courses=${id}`).then((r) => r.json())
+          ),
+        ]);
+        const courseData: { course?: typeof course } = await courseRes.json();
+        const merged = (timesResults as { teeTimes?: typeof teeTimes }[]).flatMap((r) => r.teeTimes ?? []);
+        merged.sort((a: { date: string; time: string }, b: { date: string; time: string }) =>
+          `${a.date}${a.time}`.localeCompare(`${b.date}${b.time}`)
+        );
+
+        if (cancelled) return;
+        setCourse(courseData.course ?? null);
+        setTeeTimes(merged);
+      } catch (err) {
+        if (!cancelled) console.error("Failed to fetch course data:", err);
+      } finally {
+        if (!cancelled) setLoadedKey(requestKey);
+      }
+    }
+
     fetchData();
-  }, [fetchData]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, dates, requestKey, refreshCount]);
 
   if (!course && !loading) {
     return (
@@ -78,7 +91,7 @@ export default function CoursePage() {
           address={catalogEntry?.address}
           mapsUrl={catalogEntry?.address ? mapsUrl(course.name, course.city, catalogEntry.state ?? "MN", catalogEntry.googlePlaceId) : undefined}
           dates={dates}
-          onRefreshed={() => fetchData(false)}
+          onRefreshed={() => setRefreshCount((n) => n + 1)}
         />
       )}
 
