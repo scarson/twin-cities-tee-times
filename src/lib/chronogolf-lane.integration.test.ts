@@ -18,8 +18,11 @@ function onSimulatedClock(db: D1Database): D1Database {
   } as D1Database;
 }
 
-/** Fake Chronogolf: every sheet has `openSlots` times, served 24 per page. */
-function fakeChronogolf(openSlots: number, isRateLimited: (requestNumber: number) => boolean = () => false) {
+/** Fake Chronogolf: a course's sheet has `openSlots` times on every date, served 24 per page. */
+function fakeChronogolf(
+  openSlots: number | ((courseId: string) => number),
+  isRateLimited: (requestNumber: number) => boolean = () => false
+) {
   const requests: Array<{ atMs: number; status: number }> = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const params = new URL(String(input)).searchParams;
@@ -28,7 +31,8 @@ function fakeChronogolf(openSlots: number, isRateLimited: (requestNumber: number
     if (status === 429) return new Response("", { status });
 
     const firstSlot = (Number(params.get("page")) - 1) * 24;
-    const count = Math.max(0, Math.min(24, openSlots - firstSlot));
+    const total = typeof openSlots === "number" ? openSlots : openSlots(params.get("course_ids")!);
+    const count = Math.max(0, Math.min(24, total - firstSlot));
     const teetimes = Array.from({ length: count }, (_, i) => {
       const minutes = 6 * 60 + (firstSlot + i) * 10;
       return {
@@ -44,36 +48,47 @@ function fakeChronogolf(openSlots: number, isRateLimited: (requestNumber: number
   return requests;
 }
 
-/** Fire the lane on its 5-minute schedule for `hours` and return every poll it logged. */
-async function runLane(courseCount: number, hours: number) {
+/**
+ * Fire the lane on its 5-minute schedule for `hours`. Returns every poll it
+ * logged and when each of the `inactiveCount` closed courses was reactivated.
+ */
+async function runLane(courseCount: number, hours: number, inactiveCount = 0) {
   // The adapter registry keeps pacing state between runs; a fresh module graph isolates tests.
   vi.resetModules();
   const { runCronPoll } = await import("./cron-handler");
 
   const db = createTestDb();
   const courseIds = Array.from({ length: courseCount }, (_, i) => `course-${String(i).padStart(2, "0")}`);
-  for (const id of courseIds) {
+  const inactiveIds = Array.from({ length: inactiveCount }, (_, i) => `inactive-${String(i).padStart(2, "0")}`);
+  for (const id of [...courseIds, ...inactiveIds]) {
     await seedCourse(db, {
       id,
+      is_active: inactiveIds.includes(id) ? 0 : 1,
       platform: "chronogolf",
       platform_config: JSON.stringify({ courseId: id }),
       last_had_tee_times: new Date(START_MS).toISOString(),
     });
   }
 
+  const reactivatedAtMs = new Map<string, number>();
   const env = { DB: onSimulatedClock(db) } as CloudflareEnv;
   for (let firing = START_MS; firing < START_MS + hours * 60 * MINUTE_MS; firing += 5 * MINUTE_MS) {
     await vi.advanceTimersByTimeAsync(Math.max(0, firing - Date.now()));
     let done = false;
     const run = runCronPoll(env, LANE_CRON, { scheduledTimeMs: firing }).finally(() => { done = true; });
-    while (!done) await vi.advanceTimersByTimeAsync(1000);
+    while (!done) await vi.advanceTimersByTimeAsync(5000);
     await run;
+
+    const { results: active } = await db.prepare("SELECT id FROM courses WHERE is_active = 1").all<{ id: string }>();
+    for (const { id } of active) {
+      if (inactiveIds.includes(id) && !reactivatedAtMs.has(id)) reactivatedAtMs.set(id, Date.now());
+    }
   }
 
   const { results: polls } = await db
     .prepare("SELECT course_id, date, polled_at, status FROM poll_log ORDER BY polled_at, id")
     .all<{ course_id: string; date: string; polled_at: string; status: string }>();
-  return { courseIds, polls };
+  return { courseIds, inactiveIds, polls, reactivatedAtMs };
 }
 
 /** Longest wait between polls, in minutes, over all courses for one date, from `fromMs` to the end of the simulation. */
@@ -94,19 +109,19 @@ function longestGapMinutes(
   );
 }
 
+let warnSpy: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now: START_MS });
+  warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
 describe("Chronogolf lane coverage across dates", () => {
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now: START_MS });
-    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-  });
-
   it("keeps every date polled when the active courses need more time than one run has", async () => {
     // 26 courses x 7 dates x 2 pages = 364 requests, about seven runs' worth.
     fakeChronogolf(40);
@@ -149,5 +164,50 @@ describe("Chronogolf lane coverage across dates", () => {
       const counts = DATES.map((date) => polls.filter((p) => p.course_id === id && p.date === date).length);
       expect(counts).toEqual([24, 24, 4, 4, 4, 4, 4]);
     }
+  });
+});
+
+describe("Chronogolf lane reactivation of closed courses", () => {
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  it("brings reopened courses back within about a day while active courses overfill the lane", async () => {
+    // Closed courses are found empty by their first probes, then all reopen at 7am.
+    const reopenMs = START_MS + 2 * 60 * MINUTE_MS;
+    fakeChronogolf((id) => (id.startsWith("inactive") && Date.now() < reopenMs ? 0 : 40));
+    const { inactiveIds, polls, reactivatedAtMs } = await runLane(13, 27, 13);
+
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("chronogolf lane time budget reached"));
+    expect([...reactivatedAtMs.keys()].sort()).toEqual(inactiveIds);
+    expect(Math.max(...reactivatedAtMs.values()) - reopenMs).toBeLessThanOrEqual(25 * 60 * MINUTE_MS);
+    for (const id of inactiveIds) {
+      expect(logSpy).toHaveBeenCalledWith(`Auto-activated course ${id}: tee times detected`);
+    }
+
+    // The day's first probes ran before anything reopened, and none repeated until the next day.
+    for (const id of inactiveIds) {
+      const firstDay = polls.filter((p) => p.course_id === id && Date.parse(p.polled_at) < START_MS + 23 * 60 * MINUTE_MS);
+      expect(firstDay.map((p) => [p.date, p.status])).toEqual([[DATES[0], "no_data"], [DATES[1], "no_data"]]);
+    }
+  });
+
+  it("keeps polling active courses in every run while a backlog of probes draws 429s", async () => {
+    fakeChronogolf(
+      (id) => (id.startsWith("inactive") ? 0 : 40),
+      (n) => n <= 4
+    );
+    const { courseIds, inactiveIds, polls } = await runLane(13, 1, 13);
+
+    for (let firing = START_MS; firing < START_MS + 60 * MINUTE_MS; firing += 5 * MINUTE_MS) {
+      const inRun = polls.filter((p) => {
+        const polledMs = Date.parse(p.polled_at);
+        return polledMs >= firing && polledMs < firing + 5 * MINUTE_MS;
+      });
+      expect(inRun.some((p) => courseIds.includes(p.course_id))).toBe(true);
+    }
+    expect(new Set(polls.map((p) => p.course_id))).toEqual(new Set([...courseIds, ...inactiveIds]));
   });
 });

@@ -31,6 +31,14 @@ export const CHRONOGOLF_LANE_BUDGET_MS = 210_000;
 export const INACTIVE_PROBE_INTERVAL_MINUTES = 24 * 60;
 
 /**
+ * Time at the start of each Chronogolf lane run in which due inactive probes go
+ * ahead of active polls, which in season use all the time they are given.
+ * Probes are due once a day, so most runs use none of it; the limit spreads a
+ * backlog over several runs instead of displacing a whole run of active polls.
+ */
+export const LANE_PROBES_FIRST_MS = 60_000;
+
+/**
  * Determine whether this cron invocation should actually poll,
  * based on current Central Time hour.
  *
@@ -236,7 +244,8 @@ export async function checkV4Upgrades(
  * Each invocation processes one batch of courses (determined by cronExpression).
  * Courses are assigned to batches via weighted bin-packing (CPS=3, others=1).
  * Loop order is date-outer, course-inner to prioritize today for all courses;
- * the time-limited Chronogolf lane instead polls the most overdue pairs first.
+ * the time-limited Chronogolf lane instead polls the most overdue pairs first,
+ * after a bounded slice for due probes of inactive courses.
  * A subrequest budget tracker (SUBREQUEST_BUDGET) caps work per invocation, well
  * under the paid plan's 10,000-subrequest-per-invocation platform limit.
  *
@@ -364,6 +373,70 @@ export async function runCronPoll(
       return lp ? new Date(lp).getTime() : 0; // never-polled (0) sorts first
     };
 
+    // --- Inactive courses: daily probe of today + tomorrow ---
+    const probeDates = dates.slice(0, 2);
+    const unvisitedInactive = [...inactiveCourses];
+
+    // Visit the remaining inactive courses, probing those that are due. A course
+    // begun before the cutoff gets both dates.
+    const probeInactiveCourses = async (startBeforeMs: number): Promise<void> => {
+      while (unvisitedInactive.length > 0 && Date.now() < startBeforeMs) {
+        if (budgetExhausted || laneExpired()) break;
+        const course = unvisitedInactive.shift()!;
+
+        try {
+          const lastProbed = pollTimeMap.get(`${course.id}:${probeDates[0]}`);
+          const minutesSinceProbe = lastProbed
+            ? (Date.now() - new Date(lastProbed).getTime()) / 60000
+            : Infinity;
+
+          if (minutesSinceProbe < INACTIVE_PROBE_INTERVAL_MINUTES) continue;
+
+          let foundTeeTimes = false;
+
+          for (const date of probeDates) {
+            if (laneExpired()) break;
+            const weight = platformWeight(course.platform);
+            if (budget < weight) {
+              budgetExhausted = true;
+              console.warn(
+                `Batch ${batchIndex}: subrequest budget exhausted during inactive probing`
+              );
+              break;
+            }
+
+            try {
+              const status = await pollCourse(db, course, date, env);
+              inactiveProbeCount++;
+              budget -= weight;
+
+              if (status === "success") {
+                foundTeeTimes = true;
+              }
+            } catch (probeErr) {
+              console.error(`Error probing inactive course ${course.id} for ${date}:`, probeErr);
+              inactiveProbeCount++;
+              budget -= weight;
+            }
+
+            await sleep(sleepAfterPoll(course.platform));
+          }
+
+          if (foundTeeTimes) {
+            await db
+              .prepare("UPDATE courses SET is_active = 1, last_had_tee_times = ? WHERE id = ?")
+              .bind(operationalNow.toISOString(), course.id)
+              .run();
+            console.log(`Auto-activated course ${course.id}: tee times detected`);
+          }
+        } catch (err) {
+          console.error(`Error probing inactive course ${course.id}:`, err);
+        }
+      }
+    };
+
+    if (inLane) await probeInactiveCourses(Date.now() + LANE_PROBES_FIRST_MS);
+
     // --- Active courses: date-outer, course-inner; the lane reorders by urgency ---
     const candidatePolls = dates.flatMap((date, dayOffset) =>
       activeCourses
@@ -416,61 +489,7 @@ export async function runCronPoll(
       await sleep(sleepAfterPoll(course.platform));
     }
 
-    // --- Inactive courses: daily probe of today + tomorrow ---
-    const probeDates = dates.slice(0, 2);
-
-    for (const course of inactiveCourses) {
-      if (budgetExhausted || laneExpired()) break;
-
-      try {
-        const lastProbed = pollTimeMap.get(`${course.id}:${probeDates[0]}`);
-        const minutesSinceProbe = lastProbed
-          ? (Date.now() - new Date(lastProbed).getTime()) / 60000
-          : Infinity;
-
-        if (minutesSinceProbe < INACTIVE_PROBE_INTERVAL_MINUTES) continue;
-
-        let foundTeeTimes = false;
-
-        for (const date of probeDates) {
-          if (laneExpired()) break;
-          const weight = platformWeight(course.platform);
-          if (budget < weight) {
-            budgetExhausted = true;
-            console.warn(
-              `Batch ${batchIndex}: subrequest budget exhausted during inactive probing`
-            );
-            break;
-          }
-
-          try {
-            const status = await pollCourse(db, course, date, env);
-            inactiveProbeCount++;
-            budget -= weight;
-
-            if (status === "success") {
-              foundTeeTimes = true;
-            }
-          } catch (probeErr) {
-            console.error(`Error probing inactive course ${course.id} for ${date}:`, probeErr);
-            inactiveProbeCount++;
-            budget -= weight;
-          }
-
-          await sleep(sleepAfterPoll(course.platform));
-        }
-
-        if (foundTeeTimes) {
-          await db
-            .prepare("UPDATE courses SET is_active = 1, last_had_tee_times = ? WHERE id = ?")
-            .bind(operationalNow.toISOString(), course.id)
-            .run();
-          console.log(`Auto-activated course ${course.id}: tee times detected`);
-        }
-      } catch (err) {
-        console.error(`Error probing inactive course ${course.id}:`, err);
-      }
-    }
+    await probeInactiveCourses(Infinity);
 
     // --- Housekeeping: runs only in the lane batch ---
     // The cleanup tasks are batch-agnostic and ride along with batch 0.
