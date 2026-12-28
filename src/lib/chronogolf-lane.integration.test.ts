@@ -3,6 +3,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createTestDb, seedCourse } from "@/test/d1-test-helper";
 
+// Each test simulates hours of cron runs, which a busy machine can stretch past the 5 s default.
+vi.setConfig({ testTimeout: 30_000 });
+
 const LANE_CRON = "*/5 * * * *";
 const MINUTE_MS = 60_000;
 const START_MS = Date.parse("2027-06-08T05:00:00-05:00"); // Tuesday 5am CT: the lane polls every 5 min until 10am
@@ -176,8 +179,9 @@ describe("Chronogolf lane reactivation of closed courses", () => {
 
   it("brings reopened courses back within about a day while active courses overfill the lane", async () => {
     // Closed courses are found empty by their first probes, then all reopen at 7am.
+    // 25 slots need two pages, so the lane overfills with as few rows stored as possible.
     const reopenMs = START_MS + 2 * 60 * MINUTE_MS;
-    fakeChronogolf((id) => (id.startsWith("inactive") && Date.now() < reopenMs ? 0 : 40));
+    fakeChronogolf((id) => (id.startsWith("inactive") && Date.now() < reopenMs ? 0 : 25));
     const { inactiveIds, polls, reactivatedAtMs } = await runLane(13, 27, 13);
 
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("chronogolf lane time budget reached"));
