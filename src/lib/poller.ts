@@ -2,6 +2,7 @@
 // ABOUTME: Handles per-date polling frequency and result logging to poll_log.
 import { getAdapter } from "@/adapters";
 import { upsertTeeTimes, logPoll } from "@/lib/db";
+import { pollIntervalMinutes } from "@/lib/poll-priority";
 // D1Database is a global type from @cloudflare/workers-types
 import type { CourseRow, CourseConfig } from "@/types";
 
@@ -21,12 +22,8 @@ export function shouldPollDate(
     // Today + tomorrow: always poll (frequency controlled by time-of-day cron)
     return true;
   }
-  if (dayOffset <= 7) {
-    // Days 2-7: every 30 minutes
-    return minutesSinceLastPoll >= 30;
-  }
-  // Days 8+: hourly
-  return minutesSinceLastPoll >= 60;
+  // Days 2-7: every 30 minutes; days 8+: hourly
+  return minutesSinceLastPoll >= pollIntervalMinutes(dayOffset);
 }
 
 /**
