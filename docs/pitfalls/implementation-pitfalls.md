@@ -25,7 +25,7 @@ This document serves three audiences. Start here, then go directly to the sectio
 | § | Section | You're working on... | Entries | Checklist |
 |---|---------|---------------------|---------|-----------|
 | 1 | [Time & Timezones](#section-1-time--timezones) | Any date/time logic, "today", date strings | TIME-1 | §1.C |
-| 2 | [Cloudflare Workers Runtime](#section-2-cloudflare-workers-runtime) | Bindings, secrets, env access, runtime APIs | CF-1 – CF-4 | §2.C |
+| 2 | [Cloudflare Workers Runtime](#section-2-cloudflare-workers-runtime) | Bindings, secrets, env access, runtime APIs | CF-1 – CF-5 | §2.C |
 | 3 | [Database & D1](#section-3-database--d1) | SQL queries, schema, seeding | DB-1 – DB-4 | §3.C |
 | 4 | [Course Catalog & Lifecycle](#section-4-course-catalog--lifecycle) | courses.json, polling flags, onboarding | COURSE-1 – COURSE-4 | §4.C |
 | 5 | [Auth & Sessions](#section-5-auth--sessions) | Authentication, cookies, OAuth | AUTH-1 – AUTH-2 | §5.C |
@@ -110,12 +110,29 @@ Do not assume Workers, D1, Cron Trigger, or Wrangler semantics from memory. Use 
 
 ---
 
+### CF-5: A Time-Limited Loop With an Always-Due First Tier Starves Everything Behind It
+
+**The Flaw:** Working through prioritized tiers in order (date by date from today), stopping when a wall-clock budget runs out, and starting again from the first tier next run, while the first tiers are due on *every* run. Sorting oldest-first *within* a tier does not help: it rotates the courses for one date, never the dates. The Chronogolf lane did exactly this. Its 210 s at 4 s per request is ~52 requests per run, today + tomorrow for 26 courses need at least that many, and `shouldPollDate` makes both always due.
+
+**Why It Matters:** The later tiers get zero service, not slow service. In a simulated season, dates from two days out had no regular poll in 9 days, so a golfer opening Saturday on a Tuesday saw cached times that were days old, or none. Nothing errors: the lane logs only its usual "time budget reached" warning, `poll_log` holds no failures (the missing polls are simply absent), and any test that drives a single run passes. Slower off-peak hours do not catch up either, because the budget is per run and every run restarts at today. The Chronogolf pacing plan and the 429 backoff plan both assumed later dates would "rotate across cycles"; nothing implemented that.
+
+Work placed *after* the loop starves the same way. The daily probes of inactive Chronogolf courses ran once the active polls were done, so in a simulated spring the active courses filled the lane partway through and 7 to 14 of the 26 reopened courses were not probed again, so never reactivated.
+
+**The Fix:** When a loop can be cut short, order **all** candidate work by how overdue each item is relative to its own target interval, so a skipped item keeps rising until it is served. In the lane that is `orderByUrgency` over every course/date pair, with `pollIntervalMinutes` as the only tuning knob (both in `src/lib/poll-priority.ts`). Never put an always-due tier unconditionally ahead of the rest. Rare, small work with its own schedule goes first instead, inside a time limit so a backlog cannot displace the loop: due probes get up to `LANE_PROBES_FIRST_MS` of each lane run (`src/lib/cron-handler.ts`). A new sub-limit on the lane, or a change to those intervals, MUST be checked over many simulated runs, not one (`src/lib/chronogolf-lane.integration.test.ts`).
+
+**The Lesson:** "Oldest first" is only fair across the set it sorts. For any loop with a deadline, ask what happens to the *last* item when every run is cut short: if nothing raises its priority between runs, it is never reached.
+
+*See Also:* CF-4 (why the lane has a time budget). COURSE-1 (the daily probe that reactivates a course).
+
+---
+
 ### Review Checklist {#section-2c}
 
 - [ ] **No `process.env` for bindings/secrets** — uses `getCloudflareContext()` (or `scheduled()`'s `env`) (CF-1)
 - [ ] **Local secrets present in `.dev.vars`** for any new secret binding added to `env.d.ts` (CF-2)
 - [ ] **Platform-behavior claims verified** against Cloudflare docs / `docs/research/cloudflare-limits.md`, not assumed (CF-3)
 - [ ] **Rate-limited external APIs are throttled at the limit's scope** — per-IP limits need single-lane serialization + per-request (not per-poll) spacing across overlapping cron invocations, not an in-process `sleep()` (CF-4)
+- [ ] **Loops that can be cut short order all their work by overdue-ness** — no always-due tier runs unconditionally first, and a multi-run simulated-clock test shows every item is reached (CF-5)
 
 ---
 
@@ -367,6 +384,10 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 
 # Appendix A: Historical Changelog
 
+## 2026-12-28 — CF-5 added (always-due tier starves the rest of a time-limited loop)
+
+- Added **CF-5** to Cloudflare Workers Runtime. The Chronogolf lane polled date by date from today and ran out of its 210 s budget on today + tomorrow every run, so with a season's worth of active courses later dates got no regular polls. Found by code reading and simulation of the real `runCronPoll`; production `poll_log` was not available, so confirm after deploy. Fix: order every course/date pair by minutes waited divided by its target interval. TOC range, §2.C checklist, Appendix B, and testing-pitfalls.md §5 updated alongside. Status VALIDATED (in simulation).
+
 ## 2026-10-13 — COURSE-3 amended (a misconfig that succeeds with another course's data)
 
 - Amended **COURSE-3** with the variant where a wrong config polls `success`: `stoneridge` (Stillwater, MN) had been configured since 2026-03-27 as Teesnap `stoneridgegc`, which is StoneRidge Golf Course in Prescott Valley, AZ (the research doc's year-round test tenant). Surfaced when Teesnap moved its tee-time API to `{subdomain}.api.teesnap.net/api/bookingsite/` and `/check-logs` showed `stoneridge` and `daytona` returning the booking page's HTML. The real StoneRidge books on CPS (`stoneridgemn`, `courseIds 3`, verified live: 50 slots, `courseName "StoneRidge"`). Added a §4.C checklist item to confirm the booking tenant's own identity, not just its name. Status VALIDATED.
@@ -423,6 +444,7 @@ Pitfalls that arise when a session dispatches parallel subagents and consolidate
 | CF-2 | Local secrets in `.dev.vars` | MEDIUM | VALIDATED | CF Runtime |
 | CF-3 | Verify CF platform behavior, never guess | MEDIUM | VALIDATED | CF Runtime |
 | CF-4 | Per-invocation pacing can't bound a per-IP rate limit | HIGH | VALIDATED | CF Runtime |
+| CF-5 | An always-due first tier starves the rest of a time-limited loop | HIGH | VALIDATED | CF Runtime |
 | DB-1 | Never `datetime()` in comparisons — use `sqliteIsoNow()` | HIGH | VALIDATED | Database & D1 |
 | DB-2 | Never hard-delete courses (`CASCADE` data loss) | CRITICAL | VALIDATED | Database & D1 |
 | DB-3 | Seed script overwrites D1 on every deploy | MEDIUM | VALIDATED | Database & D1 |

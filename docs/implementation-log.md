@@ -466,3 +466,40 @@ eslint-config-next 16.5.1 (range `^16.4.3`) enables `react-hooks/set-state-in-ef
 ### Quality checks
 
 New `src/app/courses/[id]/page.test.tsx` (6 tests; the stale-response test failed before the fix) and two `favoritesReady` tests in `use-favorites.test.ts`. `npm test` **794 passing / 60 files** (six pre-existing canvas warnings), `npx tsc --noEmit` clean, `npm run lint` **0 errors / 3 pre-existing warnings**.
+
+## 2026-12-28 — Chronogolf lane shares its time across all dates
+
+**Branch:** `claude/stoic-hopper-ie6j2a` → PR targets `dev`.
+
+In season the Chronogolf lane spent its whole 210 s budget (~52 requests) on today and tomorrow every run, so dates from two days out got no regular polls. The lane now ranks every course/date pair by minutes since its last poll divided by that date's target interval, and polls the most overdue first.
+
+- **`src/lib/poll-priority.ts`** — `pollIntervalMinutes` (today 2.5, tomorrow 5, days 2–7 30, days 8+ 60) and `orderByUrgency`. `shouldPollDate` reads its 30- and 60-minute thresholds from the same function.
+- **`src/lib/cron-handler.ts`** — the active-course loop walks one flat list of course/date pairs. The lane sorts it by urgency; the other four batches keep the date-by-date order. Due probes of inactive courses now run first in the lane, for up to 60 s of each run (`LANE_PROBES_FIRST_MS`); any left over run after the active polls, as in the other batches.
+- **`src/lib/chronogolf-lane.integration.test.ts`** — hours of simulated runs through the real `runCronPoll`, poller, adapter, and SQLite: overload, intermittent 429s, a load that fits, and closed courses reopening while the lane is full.
+
+### Key decisions
+
+- **Policy chosen by simulation** (9 days, first 2 discarded; 26 active courses, 40–84 slots a day, 126 runs a day). Polls are per course per day; ages are median / worst, as seen between 6am and 10pm:
+
+| Policy | Today | Tomorrow | Days +2 to +6 |
+|---|---|---|---|
+| Date by date (previous) | 117, 5 min / 1.0 h | 53, 13 min / 1.9 h | no regular polls |
+| Overdue-ness, intervals 2.5 / 5 / 30 (**chosen**) | 62, 8 min / 1.2 h | 39, 15 min / 2.2 h | 8, 70 min / 5.1 h |
+| Overdue-ness, intervals 5 / 5 / 30 | 44, 13 min / 1.9 h | 44, 13 min / 2.1 h | 9, 63 min / 4.9 h |
+| Overdue-ness, intervals 2.5 / 5 / 60 | 77, 6 min / 1.2 h | 47, 13 min / 2.2 h | 5, 1.8 h / 8.1 h |
+| 30% of each run reserved for later dates | 56, 10 min / 1.9 h | 57, 10 min / 1.9 h | 6, 90 min / 10.7 h |
+| Today always first, rest by overdue-ness | 117, 5 min / 1.0 h | 22, 24 min / 5.0 h | 4, 2.0 h / 15 h |
+
+- **Today's interval of 2.5 minutes is a weight, not a cadence.** Today is polled at most once per run; the value makes it count double against tomorrow when the lane is full.
+- **Inactive probes go first, in a time slice rather than a course count.** Active polls used the whole lane once 12 to 19 courses were active, so the probes after them never ran. A time limit also bounds slow or rate-limited probes. In a simulated spring (26 closed courses reopening over 3 weeks, three random schedules), 7 never came back with urgency ordering alone and 12 to 14 with the previous loop. With the slice all 26 came back, median 17–18 h after reopening and at most 23 h. With 13 active and 13 inactive courses, the probes cost active dates under 2% of their polls.
+- **No request-rate, budget, schema, or query changes.** Requests per day are unchanged (~6,450).
+
+### Gotchas
+
+- Right after deploy, every date past tomorrow counts as never polled and goes first, so today and tomorrow wait about six runs: up to 70 minutes if the deploy lands at 10am, 1.7 hours at 2pm (simulated). Runs are most frequent from 5am to 10am CT.
+- A failed poll counts as a poll, as before, so a pair that draws a 429 waits a full rotation. Letting failures keep their place would let a broken course hold the front of the queue.
+- A probe that fails on both dates waits until the next day, so a Chronogolf outage at probe time can cost a reopened course one extra day.
+
+### Quality checks
+
+The two overload tests failed against the previous loop (38 of 182 course/date pairs reached in the first hour) and pass now. The reopening test failed with 0 of 13 closed courses reactivated while the probes ran last. No existing test was modified. `npm test` **805 passing / 62 files** (six pre-existing canvas warnings), `npx tsc --noEmit` clean, `npm run lint` **0 errors / 3 pre-existing warnings**, `npm run build` complete. Production `poll_log` was not available: after deploy, confirm that dates two or more days out show regular Chronogolf polls.
