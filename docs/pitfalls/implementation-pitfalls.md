@@ -116,11 +116,13 @@ Do not assume Workers, D1, Cron Trigger, or Wrangler semantics from memory. Use 
 
 **Why It Matters:** The later tiers get zero service, not slow service. In a simulated season, dates from two days out had no regular poll in 9 days, so a golfer opening Saturday on a Tuesday saw cached times that were days old, or none. Nothing errors: the lane logs only its usual "time budget reached" warning, `poll_log` holds no failures (the missing polls are simply absent), and any test that drives a single run passes. Slower off-peak hours do not catch up either, because the budget is per run and every run restarts at today. The Chronogolf pacing plan and the 429 backoff plan both assumed later dates would "rotate across cycles"; nothing implemented that.
 
-**The Fix:** When a loop can be cut short, order **all** candidate work by how overdue each item is relative to its own target interval, so a skipped item keeps rising until it is served. In the lane that is `orderByUrgency` over every course/date pair, with `pollIntervalMinutes` as the only tuning knob (both in `src/lib/poll-priority.ts`). Never put an always-due tier unconditionally ahead of the rest. A new sub-limit on the lane, or a change to those intervals, MUST be checked over many simulated runs, not one (`src/lib/chronogolf-lane.integration.test.ts`).
+Work placed *after* the loop starves the same way. The daily probes of inactive Chronogolf courses ran once the active polls were done, so in a simulated spring the active courses filled the lane partway through and 7 to 14 of the 26 reopened courses were not probed again, so never reactivated.
+
+**The Fix:** When a loop can be cut short, order **all** candidate work by how overdue each item is relative to its own target interval, so a skipped item keeps rising until it is served. In the lane that is `orderByUrgency` over every course/date pair, with `pollIntervalMinutes` as the only tuning knob (both in `src/lib/poll-priority.ts`). Never put an always-due tier unconditionally ahead of the rest. Rare, small work with its own schedule goes first instead, inside a time limit so a backlog cannot displace the loop: due probes get up to `LANE_PROBES_FIRST_MS` of each lane run (`src/lib/cron-handler.ts`). A new sub-limit on the lane, or a change to those intervals, MUST be checked over many simulated runs, not one (`src/lib/chronogolf-lane.integration.test.ts`).
 
 **The Lesson:** "Oldest first" is only fair across the set it sorts. For any loop with a deadline, ask what happens to the *last* item when every run is cut short: if nothing raises its priority between runs, it is never reached.
 
-*See Also:* CF-4 (why the lane has a time budget). Known remaining instance: inactive Chronogolf courses are probed only after the active loop, so an active loop that uses the whole budget leaves them unprobed.
+*See Also:* CF-4 (why the lane has a time budget). COURSE-1 (the daily probe that reactivates a course).
 
 ---
 
